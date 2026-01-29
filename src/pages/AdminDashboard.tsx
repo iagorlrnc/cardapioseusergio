@@ -270,7 +270,7 @@ export default function AdminDashboard() {
         today.getDate() + 1,
       );
 
-      // Buscar pedidos do dia
+      // Buscar pedidos do dia com status concluído para calcular estatísticas
       const { data: dailyOrders, error: ordersError } = await supabase
         .from("orders")
         .select("*")
@@ -285,55 +285,106 @@ export default function AdminDashboard() {
         return;
       }
 
+      // Buscar itens dos pedidos para calcular top 5 vendidos
+      const { data: orderItems } = await supabase
+        .from("order_items")
+        .select("*, menu_items(name)")
+        .in(
+          "order_id",
+          dailyOrders.map((o) => o.id),
+        );
+
       // Calcular estatísticas
       const totalOrders = dailyOrders.length;
       const totalRevenue = dailyOrders.reduce(
         (sum, order) => sum + (order.total || 0),
         0,
       );
-      const completedOrders = dailyOrders.filter(
-        (o) => o.status === "completed",
-      ).length;
-      const cancelledOrders = dailyOrders.filter(
-        (o) => o.status === "cancelled",
-      ).length;
-      const pendingOrders = dailyOrders.filter(
-        (o) => o.status === "pending",
-      ).length;
-      const preparingOrders = dailyOrders.filter(
-        (o) => o.status === "preparing",
-      ).length;
-      const readyOrders = dailyOrders.filter(
-        (o) => o.status === "ready",
-      ).length;
+      // Valores não usados neste novo relatório, mas mantidos para referência
+      // const completedOrders = dailyOrders.filter(
+      //   (o) => o.status === "completed",
+      // ).length;
+      // const cancelledOrders = dailyOrders.filter(
+      //   (o) => o.status === "cancelled",
+      // ).length;
 
-      // Contar formas de pagamento
-      const paymentMethods = dailyOrders.reduce(
-        (acc, order) => {
-          const method = order.payment_method || "Não informado";
-          acc[method] = (acc[method] || 0) + 1;
-          return acc;
-        },
-        {} as Record<string, number>,
-      );
+      // Calcular top 5 itens mais vendidos
+      const itemSalesMap = new Map<
+        string,
+        { quantity: number; name: string }
+      >();
+      orderItems?.forEach((item) => {
+        const name =
+          (item.menu_items as { name: string })?.name || "Item desconhecido";
+        const current = itemSalesMap.get(name) || { quantity: 0, name };
+        current.quantity += item.quantity;
+        itemSalesMap.set(name, current);
+      });
 
-      // Buscar informações de funcionários
-      const employeeOrderCounts = dailyOrders.reduce(
-        (acc, order) => {
-          if (order.assigned_to) {
-            acc[order.assigned_to] = (acc[order.assigned_to] || 0) + 1;
-          }
-          return acc;
-        },
-        {} as Record<string, number>,
-      );
+      const topItems = Array.from(itemSalesMap.values())
+        .sort((a, b) => b.quantity - a.quantity)
+        .slice(0, 5);
 
+      // Calcular formas de pagamento com valor total
+      const paymentMethodsData = new Map<
+        string,
+        { count: number; total: number }
+      >();
+      dailyOrders.forEach((order) => {
+        const method = order.payment_method || "Não informado";
+        const current = paymentMethodsData.get(method) || {
+          count: 0,
+          total: 0,
+        };
+        current.count += 1;
+        current.total += order.total || 0;
+        paymentMethodsData.set(method, current);
+      });
+
+      // Buscar informações detalhadas de funcionários
       const { data: employees } = await supabase
         .from("users")
         .select("id, username")
         .eq("is_employee", true);
 
-      // Criar PDF diretamente
+      const employeePerformanceMap = new Map<
+        string,
+        {
+          username: string;
+          completedOrders: number;
+          cancelledOrders: number;
+          totalRevenue: number;
+        }
+      >();
+
+      if (employees) {
+        employees.forEach((emp) => {
+          employeePerformanceMap.set(emp.id, {
+            username: emp.username,
+            completedOrders: 0,
+            cancelledOrders: 0,
+            totalRevenue: 0,
+          });
+        });
+
+        // Calcular performance de cada funcionário
+        dailyOrders.forEach((order) => {
+          if (
+            order.assigned_to &&
+            employeePerformanceMap.has(order.assigned_to)
+          ) {
+            const perf = employeePerformanceMap.get(order.assigned_to)!;
+            if (order.status === "completed") {
+              perf.completedOrders += 1;
+              perf.totalRevenue += order.total || 0;
+            } else if (order.status === "cancelled") {
+              perf.cancelledOrders += 1;
+            }
+          }
+        });
+      }
+
+      // Criar PDF
       const pdf = new jsPDF({
         orientation: "portrait",
         unit: "mm",
@@ -344,39 +395,120 @@ export default function AdminDashboard() {
       const pageHeight = pdf.internal.pageSize.getHeight();
       const margin = 15;
       let yPosition = margin;
-      const textWidth = pageWidth - 2 * margin;
 
-      // Configurar fontes
+      // ========== CABEÇALHO ==========
+      // Foto centralizada e redonda
+      const imgWidth = 15;
+      const imgHeight = 15;
+      const xCenter = pageWidth / 2 - imgWidth / 2;
+
+      // Função para criar imagem redonda
+      const createCircleImage = async () => {
+        try {
+          const canvas = document.createElement("canvas");
+          const ctx = canvas.getContext("2d");
+          if (!ctx) return;
+
+          const size = 300;
+          canvas.width = size;
+          canvas.height = size;
+
+          // Carregar imagem
+          const img = new Image();
+          img.crossOrigin = "anonymous";
+
+          return new Promise<string>((resolve) => {
+            img.onload = () => {
+              // Desenhar círculo branco de fundo
+              ctx.fillStyle = "#ffffff";
+              ctx.fillRect(0, 0, size, size);
+
+              // Criar clipping circle
+              ctx.beginPath();
+              ctx.arc(size / 2, size / 2, size / 2, 0, Math.PI * 2);
+              ctx.clip();
+
+              // Desenhar imagem
+              ctx.drawImage(img, 0, 0, size, size);
+
+              // Retornar data URL
+              resolve(canvas.toDataURL("image/png"));
+            };
+
+            img.onerror = () => {
+              resolve(""); // Retornar vazio se falhar
+            };
+
+            img.src = "/public/assets/icon.jpg";
+          });
+        } catch (e) {
+          console.warn("Erro ao criar imagem redonda:", e);
+          return "";
+        }
+      };
+
+      // Adicionar imagem redonda
+      const circleImageData = await createCircleImage();
+      if (circleImageData) {
+        try {
+          pdf.addImage(
+            circleImageData,
+            "PNG",
+            xCenter,
+            yPosition,
+            imgWidth,
+            imgHeight,
+          );
+
+          // Desenhar borda circular
+          pdf.setDrawColor(170, 52, 28);
+          pdf.setLineWidth(0.5);
+          pdf.circle(
+            xCenter + imgWidth / 2,
+            yPosition + imgHeight / 2,
+            imgWidth / 2,
+            "S",
+          );
+        } catch (e) {
+          console.warn("Erro ao adicionar imagem ao PDF:", e);
+        }
+      }
+
+      yPosition += imgHeight + 8;
+
+      // Subtítulo "Relatório diário" centralizado
       pdf.setFont("helvetica", "bold");
-      pdf.setFontSize(20);
-      pdf.setTextColor(170, 52, 28); // Cor #aa341c
-      pdf.text("Seu Sérgio", margin, yPosition);
+      pdf.setFontSize(21);
+      pdf.setTextColor(51, 51, 51);
+      pdf.text("Relatório Diário", pageWidth / 2, yPosition, {
+        align: "center",
+      });
 
       yPosition += 10;
-      pdf.setFontSize(14);
-      pdf.setTextColor(51, 51, 51); // Cor #333
-      pdf.text("Relatório Diário", margin, yPosition);
 
-      yPosition += 8;
-      pdf.setFontSize(10);
-      pdf.setTextColor(102, 102, 102); // Cor #666
-      pdf.text(
-        today.toLocaleDateString("pt-BR", {
-          weekday: "long",
-          year: "numeric",
-          month: "long",
-          day: "numeric",
-        }),
-        margin,
-        yPosition,
-      );
+      // Data por extenso no lado esquerdo
+      pdf.setFont("helvetica", "normal");
+      pdf.setFontSize(11);
+      pdf.setTextColor(102, 102, 102);
+      const dateStr = today.toLocaleDateString("pt-BR", {
+        weekday: "long",
+        year: "numeric",
+        month: "long",
+        day: "numeric",
+      });
+      const capitalizedDateStr =
+        dateStr.charAt(0).toUpperCase() + dateStr.slice(1);
+      pdf.text(capitalizedDateStr, margin, yPosition);
 
-      yPosition += 12;
-      pdf.setDrawColor(0);
+      yPosition += 5;
+
+      // Linha separadora
+      pdf.setDrawColor(170, 52, 28);
       pdf.line(margin, yPosition, pageWidth - margin, yPosition);
 
-      // Resumo Geral
       yPosition += 8;
+
+      // ========== RESUMO GERAL ==========
       pdf.setFont("helvetica", "bold");
       pdf.setFontSize(12);
       pdf.setTextColor(170, 52, 28);
@@ -387,46 +519,44 @@ export default function AdminDashboard() {
       pdf.setFontSize(10);
       pdf.setTextColor(0);
 
-      const summaryData = [
-        [`Total de Pedidos: ${totalOrders}`],
-        [`Faturamento Total: R$ ${totalRevenue.toFixed(2)}`],
-        [
-          `Ticket Médio: R$ ${(totalOrders > 0 ? totalRevenue / totalOrders : 0).toFixed(2)}`,
-        ],
-      ];
+      pdf.text(`Total de Pedidos: ${totalOrders}`, margin + 3, yPosition);
+      yPosition += 6;
+      pdf.text(
+        `Faturamento Total: R$ ${totalRevenue.toFixed(2)}`,
+        margin + 3,
+        yPosition,
+      );
 
-      summaryData.forEach((line) => {
-        pdf.text(line[0], margin + 5, yPosition);
-        yPosition += 6;
-      });
+      yPosition += 10;
 
-      // Status dos Pedidos
-      yPosition += 4;
+      // ========== TOP 5 ITENS MAIS VENDIDOS ==========
       pdf.setFont("helvetica", "bold");
       pdf.setFontSize(12);
       pdf.setTextColor(170, 52, 28);
-      pdf.text("Status dos Pedidos", margin, yPosition);
+      pdf.text("Itens Mais Vendidos", margin, yPosition);
 
       yPosition += 8;
       pdf.setFont("helvetica", "normal");
       pdf.setFontSize(10);
       pdf.setTextColor(0);
 
-      const statusData = [
-        [`Aguardando: ${pendingOrders}`],
-        [`Preparando: ${preparingOrders}`],
-        [`Pronto: ${readyOrders}`],
-        [`Finalizado: ${completedOrders}`],
-        [`Cancelado: ${cancelledOrders}`],
-      ];
-
-      statusData.forEach((line) => {
-        pdf.text(line[0], margin + 5, yPosition);
+      if (topItems.length > 0) {
+        topItems.forEach((item, index) => {
+          pdf.text(
+            `${index + 1}. ${item.name} - ${item.quantity} unidades`,
+            margin + 3,
+            yPosition,
+          );
+          yPosition += 6;
+        });
+      } else {
+        pdf.text("Sem vendas registradas", margin + 3, yPosition);
         yPosition += 6;
-      });
+      }
 
-      // Formas de Pagamento
       yPosition += 4;
+
+      // ========== FORMAS DE PAGAMENTO ==========
       pdf.setFont("helvetica", "bold");
       pdf.setFontSize(12);
       pdf.setTextColor(170, 52, 28);
@@ -437,7 +567,7 @@ export default function AdminDashboard() {
       pdf.setFontSize(10);
       pdf.setTextColor(0);
 
-      Object.entries(paymentMethods).forEach(([method, count]) => {
+      paymentMethodsData.forEach((data, method) => {
         const methodLabel =
           method === "pix"
             ? "PIX"
@@ -448,30 +578,41 @@ export default function AdminDashboard() {
                 : method === "cartao_debito"
                   ? "Cartão de Débito"
                   : method;
-        pdf.text(`${methodLabel}: ${count}`, margin + 5, yPosition);
+        pdf.text(
+          `${methodLabel}: ${data.count} transações - R$ ${data.total.toFixed(2)}`,
+          margin + 3,
+          yPosition,
+        );
         yPosition += 6;
+
+        // Verificar se precisa de nova página
+        if (yPosition > pageHeight - margin - 20) {
+          pdf.addPage();
+          yPosition = margin;
+        }
       });
 
-      // Performance por Funcionário
+      yPosition += 4;
+
+      // ========== PERFORMANCE DOS FUNCIONÁRIOS ==========
       if (employees && employees.length > 0) {
-        yPosition += 4;
         pdf.setFont("helvetica", "bold");
         pdf.setFontSize(12);
         pdf.setTextColor(170, 52, 28);
-        pdf.text("Performance por Funcionário", margin, yPosition);
+        pdf.text("Performance dos Funcionários", margin, yPosition);
 
         yPosition += 8;
         pdf.setFont("helvetica", "normal");
-        pdf.setFontSize(10);
+        pdf.setFontSize(9);
         pdf.setTextColor(0);
 
-        employees.forEach((emp) => {
-          const count = employeeOrderCounts[emp.id] || 0;
-          pdf.text(`${emp.username}: ${count} pedidos`, margin + 5, yPosition);
+        employeePerformanceMap.forEach((perf) => {
+          const lineText = `${perf.username}: ${perf.completedOrders} finalizados, ${perf.cancelledOrders} cancelados, R$ ${perf.totalRevenue.toFixed(2)}`;
+          pdf.text(lineText, margin + 3, yPosition);
           yPosition += 6;
 
           // Verificar se precisa de nova página
-          if (yPosition > pageHeight - margin) {
+          if (yPosition > pageHeight - margin - 10) {
             pdf.addPage();
             yPosition = margin;
           }
@@ -482,7 +623,7 @@ export default function AdminDashboard() {
       yPosition = pageHeight - margin - 5;
       pdf.setFont("helvetica", "normal");
       pdf.setFontSize(8);
-      pdf.setTextColor(153, 153, 153);
+      pdf.setTextColor(0, 0, 0);
       pdf.text(
         `Relatório gerado em ${new Date().toLocaleString("pt-BR")}`,
         pageWidth / 2,
